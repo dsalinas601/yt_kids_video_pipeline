@@ -19,9 +19,10 @@ class LocalOrDriveFsAdapter:
     def __init__(self, base_dir: str | Path) -> None:
         self._base_dir = Path(base_dir)
 
-    def raw_recording_path(self, video_id: str) -> str:
-        """Return expected raw recording path under 01_raw/{video_id}.mkv."""
-        return str(self._base_dir / "01_raw" / f"{video_id}.mkv")
+    def raw_recording_path(self, video_id: str, extension: str = ".mkv") -> str:
+        """Return expected raw recording path under 01_raw/{video_id}{extension}."""
+        normalized_ext = extension if extension.startswith(".") else f".{extension}"
+        return str(self._base_dir / "01_raw" / f"{video_id}{normalized_ext}")
 
     def output_log_path(self, video_id: str) -> str:
         """Return log file path under 03_output/{video_id}/pipeline.log."""

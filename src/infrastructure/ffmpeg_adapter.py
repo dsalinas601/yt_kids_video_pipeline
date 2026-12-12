@@ -4,6 +4,7 @@ import json
 import re
 import subprocess
 from fractions import Fraction
+from pathlib import Path
 from typing import Any
 
 from src.domain.constants import (
@@ -12,11 +13,13 @@ from src.domain.constants import (
     PROXY_GAME_VOLUME,
     PROXY_HEIGHT,
     PROXY_VOICE_VOLUME,
+    VOICE_BANDPASS_HIGHPASS_HZ,
+    VOICE_BANDPASS_LOWPASS_HZ,
     VOICE_TRACK_CHANNELS,
     VOICE_TRACK_SAMPLE_RATE,
 )
-from src.domain.ffmpeg_builder import BASE_AUDIO_MIX_INPUTS, FilterComplexSpec
-from src.domain.models import CleanVideo, RawRecording
+from src.domain.ffmpeg_builder import SFX_INPUT_START_INDEX, FilterComplexSpec
+from src.domain.models import AudioLayout, CleanVideo, RawRecording
 
 DEFAULT_SUBPROCESS_TIMEOUT_SEC: float = 1800.0
 
@@ -32,6 +35,14 @@ def _isolate_hook_input(filter_complex: str, hook_input_idx: int) -> str:
         (
             r"[0:a:0]\1,asplit=2[voice_mix][voice_sc];"
             rf"[{hook_input_idx}:a:0]\1[voice_hook_src]"
+        ),
+        isolated,
+    )
+    isolated = re.sub(
+        r"\[0:a:0\]([^;]*?),asplit=3\[mix_hook_src\]\[mix_main\]\[mix_sc\]",
+        (
+            r"[0:a:0]\1,asplit=2[mix_main][mix_sc];"
+            rf"[{hook_input_idx}:a:0]\1[mix_hook_src]"
         ),
         isolated,
     )
@@ -83,18 +94,56 @@ class FfmpegCliAdapter:
             audio_streams=meta["audio_streams"],
         )
 
-    def generate_proxy(self, clean_video_path: str, proxy_output_path: str) -> str:
-        """Generate a 360p/15fps proxy video mixing voice (100%) and game audio (25%)."""
+    def remux_to_clean_base(self, input_path: str, output_clean_path: str) -> CleanVideo:
+        """Remux a single-track video losslessly to clean_base.mp4 with faststart."""
+        command: list[str] = [
+            self._ffmpeg_bin,
+            "-y",
+            "-i",
+            input_path,
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0",
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            output_clean_path,
+        ]
+        try:
+            subprocess.run(
+                command,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=self._timeout_sec,
+            )
+        except Exception:
+            Path(output_clean_path).unlink(missing_ok=True)
+            raise
+        return self.probe_clean_video(output_clean_path)
+
+    def generate_proxy(
+        self,
+        clean_video_path: str,
+        proxy_output_path: str,
+        audio_layout: AudioLayout = AudioLayout.SPLIT_TRACKS,
+    ) -> str:
+        """Generate a 360p/15fps proxy video adapted to the detected AudioLayout."""
         if self._has_nvenc():
             video_codec_args = ["-c:v", "h264_nvenc", "-preset", "p4"]
         else:
             video_codec_args = ["-c:v", "libx264", "-preset", "ultrafast"]
 
-        proxy_audio_mix = (
-            f"[0:a:0]aresample={AUDIO_SAMPLE_RATE},volume={PROXY_VOICE_VOLUME}[v];"
-            f"[0:a:1]aresample={AUDIO_SAMPLE_RATE},volume={PROXY_GAME_VOLUME}[g];"
-            "[v][g]amix=inputs=2:duration=first:normalize=0[aout]"
-        )
+        if audio_layout == AudioLayout.MIXED_SINGLE_TRACK:
+            proxy_audio_mix = f"[0:a:0]aresample={AUDIO_SAMPLE_RATE}[aout]"
+        else:
+            proxy_audio_mix = (
+                f"[0:a:0]aresample={AUDIO_SAMPLE_RATE},volume={PROXY_VOICE_VOLUME}[v];"
+                f"[0:a:1]aresample={AUDIO_SAMPLE_RATE},volume={PROXY_GAME_VOLUME}[g];"
+                "[v][g]amix=inputs=2:duration=first:normalize=0[aout]"
+            )
 
         command: list[str] = [
             self._ffmpeg_bin,
@@ -125,8 +174,13 @@ class FfmpegCliAdapter:
         )
         return proxy_output_path
 
-    def extract_voice_track(self, clean_video_path: str, output_wav_path: str) -> str:
-        """Extract voice stream 0:a:0 as 16kHz mono PCM WAV for transcription."""
+    def extract_voice_track(
+        self,
+        clean_video_path: str,
+        output_wav_path: str,
+        audio_layout: AudioLayout = AudioLayout.SPLIT_TRACKS,
+    ) -> str:
+        """Extract audio stream 0:a:0 as 16kHz mono PCM WAV for transcription."""
         command: list[str] = [
             self._ffmpeg_bin,
             "-y",
@@ -134,14 +188,28 @@ class FfmpegCliAdapter:
             clean_video_path,
             "-map",
             "0:a:0",
-            "-ac",
-            str(VOICE_TRACK_CHANNELS),
-            "-ar",
-            str(VOICE_TRACK_SAMPLE_RATE),
-            "-c:a",
-            "pcm_s16le",
-            output_wav_path,
         ]
+        if audio_layout == AudioLayout.MIXED_SINGLE_TRACK:
+            command.extend(
+                [
+                    "-af",
+                    (
+                        f"highpass=f={VOICE_BANDPASS_HIGHPASS_HZ},"
+                        f"lowpass=f={VOICE_BANDPASS_LOWPASS_HZ},afftdn"
+                    ),
+                ]
+            )
+        command.extend(
+            [
+                "-ac",
+                str(VOICE_TRACK_CHANNELS),
+                "-ar",
+                str(VOICE_TRACK_SAMPLE_RATE),
+                "-c:a",
+                "pcm_s16le",
+                output_wav_path,
+            ]
+        )
         subprocess.run(
             command,
             check=True,
@@ -202,7 +270,7 @@ class FfmpegCliAdapter:
         for sfx_path in filter_spec.sfx_input_paths:
             command.extend(["-i", sfx_path])
 
-        hook_input_idx = BASE_AUDIO_MIX_INPUTS + len(filter_spec.sfx_input_paths)
+        hook_input_idx = SFX_INPUT_START_INDEX + len(filter_spec.sfx_input_paths)
         command.extend(["-i", clean_video_path])
         effective_filter_complex = _isolate_hook_input(
             filter_spec.filter_complex,

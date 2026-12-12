@@ -17,12 +17,20 @@ from src.domain.constants import (
     MIN_AUDIO_TRACKS,
     MIN_EVENT_GAP_SEC,
     MIN_HOOK_DURATION_SEC,
+    SPLIT_LAYOUT_MIN_TRACKS,
 )
 from src.domain.errors import (
     DomainError,
     InvalidAudioTracksError,
     InvalidTimeSegmentError,
 )
+
+
+class AudioLayout(StrEnum):
+    """Detected audio track layout for input recordings and clean base videos."""
+
+    SPLIT_TRACKS = "SPLIT_TRACKS"
+    MIXED_SINGLE_TRACK = "MIXED_SINGLE_TRACK"
 
 
 class EventCategory(StrEnum):
@@ -84,7 +92,7 @@ class TimeSegment(BaseModel):
 
 
 class RawRecording(BaseModel):
-    """Validated metadata for the original multitrack .mkv recording."""
+    """Validated metadata for the original .mkv or .mp4 recording."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -100,7 +108,7 @@ class RawRecording(BaseModel):
         if self.audio_streams < MIN_AUDIO_TRACKS:
             raise InvalidAudioTracksError(
                 f"Recording '{self.file_path}' has {self.audio_streams} audio stream(s); "
-                f"at least {MIN_AUDIO_TRACKS} are required."
+                f"at least {MIN_AUDIO_TRACKS} is required."
             )
         if (
             not self.file_path.strip()
@@ -112,9 +120,16 @@ class RawRecording(BaseModel):
             raise DomainError("RawRecording metadata contains invalid or empty values.")
         return self
 
+    @property
+    def audio_layout(self) -> AudioLayout:
+        """Return detected AudioLayout based on number of audio streams."""
+        if self.audio_streams >= SPLIT_LAYOUT_MIN_TRACKS:
+            return AudioLayout.SPLIT_TRACKS
+        return AudioLayout.MIXED_SINGLE_TRACK
+
 
 class CleanVideo(BaseModel):
-    """Validated metadata for clean_base.mp4 after silence removal."""
+    """Validated metadata for clean_base.mp4 after silence removal or lossless remux."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -123,14 +138,14 @@ class CleanVideo(BaseModel):
     height: int = CANVAS_HEIGHT
     fps: float = 60.0
     duration_sec: float
-    audio_streams: int = MIN_AUDIO_TRACKS
+    audio_streams: int = SPLIT_LAYOUT_MIN_TRACKS
 
     @model_validator(mode="after")
     def _validate_clean_video(self) -> "CleanVideo":
         if self.audio_streams < MIN_AUDIO_TRACKS:
             raise InvalidAudioTracksError(
                 f"CleanVideo '{self.file_path}' has {self.audio_streams} audio stream(s); "
-                f"at least {MIN_AUDIO_TRACKS} are required."
+                f"at least {MIN_AUDIO_TRACKS} is required."
             )
         if (
             not self.file_path.strip()
@@ -141,6 +156,13 @@ class CleanVideo(BaseModel):
         ):
             raise DomainError("CleanVideo metadata contains invalid or empty values.")
         return self
+
+    @property
+    def audio_layout(self) -> AudioLayout:
+        """Return detected AudioLayout based on number of audio streams."""
+        if self.audio_streams >= SPLIT_LAYOUT_MIN_TRACKS:
+            return AudioLayout.SPLIT_TRACKS
+        return AudioLayout.MIXED_SINGLE_TRACK
 
 
 class DynamicEvent(BaseModel):

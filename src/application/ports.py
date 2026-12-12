@@ -6,7 +6,7 @@ from typing import Any, Protocol
 
 from src.domain.coppa_rules import TranscriptSegment
 from src.domain.ffmpeg_builder import FilterComplexSpec
-from src.domain.models import CleanVideo, EditorialPlan, RawRecording
+from src.domain.models import AudioLayout, CleanVideo, EditorialPlan, RawRecording
 from src.domain.recipe import EditorialRecipe
 
 
@@ -79,11 +79,24 @@ class MediaProcessorPort(Protocol):
     def probe_clean_video(self, clean_video_path: str) -> CleanVideo:
         """Inspect cached clean_base.mp4 and return validated CleanVideo."""
 
-    def generate_proxy(self, clean_video_path: str, proxy_output_path: str) -> str:
+    def remux_to_clean_base(self, input_path: str, output_clean_path: str) -> CleanVideo:
+        """Remux a single-track recording losslessly to clean_base.mp4 without silence cutting."""
+
+    def generate_proxy(
+        self,
+        clean_video_path: str,
+        proxy_output_path: str,
+        audio_layout: AudioLayout = AudioLayout.SPLIT_TRACKS,
+    ) -> str:
         """Generate a lightweight 360p/15fps proxy video from clean_base.mp4."""
 
-    def extract_voice_track(self, clean_video_path: str, output_wav_path: str) -> str:
-        """Extract voice stream 0:a:0 as 16kHz mono WAV for deterministic transcription."""
+    def extract_voice_track(
+        self,
+        clean_video_path: str,
+        output_wav_path: str,
+        audio_layout: AudioLayout = AudioLayout.SPLIT_TRACKS,
+    ) -> str:
+        """Extract audio stream 0:a:0 as 16kHz mono WAV for deterministic transcription."""
 
     def extract_frame(
         self,

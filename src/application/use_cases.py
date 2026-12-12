@@ -27,9 +27,11 @@ from src.domain.coppa_rules import (
 from src.domain.errors import DomainError, ThumbnailArtError
 from src.domain.ffmpeg_builder import build_filter_complex
 from src.domain.models import (
+    AudioLayout,
     CleanVideo,
     EditorialPlan,
     PipelineOutput,
+    RawRecording,
     SafetySeverity,
     normalize_plan_timestamps_to_duration,
 )
@@ -70,14 +72,19 @@ class ProcessVideoUseCase:
         stop_after_plan: bool = False,
     ) -> PipelineOutput:
         """Execute all 5 post-production stages sequentially for a single recording."""
-        # Stage 1: Probe + validate RawRecording (aborts with InvalidAudioTracksError if <2 tracks)
+        # Stage 1: Probe + validate RawRecording (aborts with InvalidAudioTracksError if <1 track)
         t0 = time.perf_counter()
         self._logger.info("Starting Stage 1 (Probe) for input=%s", input_path)
         raw_recording = self._media_processor.probe_recording(input_path)
         paths = self._storage.ensure_video_directories(video_id)
-        self._logger.info("Stage 1 (Probe) completed in %.3fs", time.perf_counter() - t0)
+        self._logger.info(
+            "Stage 1 (Probe) completed in %.3fs | audio_layout=%s audio_streams=%d",
+            time.perf_counter() - t0,
+            raw_recording.audio_layout.value,
+            raw_recording.audio_streams,
+        )
 
-        # Stage 2: Silence removal (idempotent if clean_base.mp4 exists)
+        # Stage 2: Silence removal (SPLIT_TRACKS) or lossless remux (MIXED_SINGLE_TRACK)
         t1 = time.perf_counter()
         self._logger.info("Starting Stage 2 (Silence removal) for video_id=%s", video_id)
         clean_video, clean_regenerated = self._resolve_clean_video(raw_recording, paths)
@@ -87,8 +94,9 @@ class ProcessVideoUseCase:
                 paths.editorial_plan_path,
             )
         self._logger.info(
-            "Stage 2 (Silence removal) completed in %.3fs",
+            "Stage 2 (Silence removal) completed in %.3fs | silence_removal=%s",
             time.perf_counter() - t1,
+            _silence_removal_status(clean_video.audio_layout),
         )
 
         # Stage 3: Proxy 360p/15fps + COPPA Transcription + Multimodal analysis
@@ -100,7 +108,12 @@ class ProcessVideoUseCase:
             force_reanalyze=force_reanalyze or clean_regenerated,
         )
         if paths.editorial_review_path:
-            review_md = _build_editorial_review_markdown(video_id, plan, self._recipe)
+            review_md = _build_editorial_review_markdown(
+                video_id,
+                plan,
+                self._recipe,
+                audio_layout=clean_video.audio_layout,
+            )
             self._storage.save_editorial_review(review_md, paths.editorial_review_path)
         self._logger.info(
             "Stage 3 (Multimodal analysis) completed in %.3fs | input_tokens=%d output_tokens=%d",
@@ -115,6 +128,7 @@ class ProcessVideoUseCase:
                 plan=plan,
                 token_usage=token_usage,
                 recipe=self._recipe,
+                audio_layout=clean_video.audio_layout,
             )
             self._storage.save_metadata_and_audit(audit_payload, paths.metadata_audit_path)
             self._logger.info(
@@ -136,6 +150,8 @@ class ProcessVideoUseCase:
             font_path=paths.font_path,
             sfx_dir=paths.sfx_dir,
             recipe=self._recipe if self._recipe_provided else None,
+            audio_layout=clean_video.audio_layout,
+            target_fps=clean_video.fps,
         )
         final_video_path = self._media_processor.render_final_video(
             clean_video_path=clean_video.file_path,
@@ -173,6 +189,7 @@ class ProcessVideoUseCase:
             plan=plan,
             token_usage=token_usage,
             recipe=self._recipe,
+            audio_layout=clean_video.audio_layout,
         )
         self._storage.save_metadata_and_audit(audit_payload, paths.metadata_audit_path)
         self._logger.info(
@@ -189,7 +206,7 @@ class ProcessVideoUseCase:
 
     def _resolve_clean_video(
         self,
-        raw_recording: Any,
+        raw_recording: RawRecording,
         paths: VideoWorkspacePaths,
     ) -> tuple[CleanVideo, bool]:
         if self._storage.exists(paths.clean_base_path):
@@ -202,6 +219,19 @@ class ProcessVideoUseCase:
                     exc,
                     paths.clean_base_path,
                 )
+        if raw_recording.audio_layout == AudioLayout.MIXED_SINGLE_TRACK:
+            self._logger.info(
+                "Single-track mixed audio detected; skipping auto-editor "
+                "and remuxing losslessly: %s",
+                paths.clean_base_path,
+            )
+            return (
+                self._media_processor.remux_to_clean_base(
+                    raw_recording.file_path,
+                    paths.clean_base_path,
+                ),
+                True,
+            )
         return self._silence_remover.remove_silences(raw_recording, paths.clean_base_path), True
 
     def _has_recipe_mismatch(self, plan: EditorialPlan) -> bool:
@@ -242,10 +272,17 @@ class ProcessVideoUseCase:
             proxy_path = paths.proxy_path
         else:
             self._logger.info("Generating 360p/15fps proxy video: %s", paths.proxy_path)
-            proxy_path = self._media_processor.generate_proxy(
-                clean_video.file_path,
-                paths.proxy_path,
-            )
+            if clean_video.audio_layout == AudioLayout.MIXED_SINGLE_TRACK:
+                proxy_path = self._media_processor.generate_proxy(
+                    clean_video.file_path,
+                    paths.proxy_path,
+                    audio_layout=clean_video.audio_layout,
+                )
+            else:
+                proxy_path = self._media_processor.generate_proxy(
+                    clean_video.file_path,
+                    paths.proxy_path,
+                )
         analysis = self._multimodal_analyzer.analyze_video(proxy_path)
         normalized_plan, ts_warnings = normalize_plan_timestamps_to_duration(
             analysis.plan,
@@ -280,7 +317,17 @@ class ProcessVideoUseCase:
 
         voice_wav = paths.voice_track_path or f"{clean_video.file_path}.voice.wav"
         self._logger.info("Extracting voice track for COPPA transcription: %s", voice_wav)
-        extracted_wav = self._media_processor.extract_voice_track(clean_video.file_path, voice_wav)
+        if clean_video.audio_layout == AudioLayout.MIXED_SINGLE_TRACK:
+            extracted_wav = self._media_processor.extract_voice_track(
+                clean_video.file_path,
+                voice_wav,
+                audio_layout=clean_video.audio_layout,
+            )
+        else:
+            extracted_wav = self._media_processor.extract_voice_track(
+                clean_video.file_path,
+                voice_wav,
+            )
         segments = self._transcriber.transcribe(extracted_wav)
         self._storage.save_transcript(segments, transcript_path)
         return segments
@@ -360,14 +407,23 @@ def _build_thumbnail_scene_prompt(plan: EditorialPlan) -> str:
     return ". ".join(parts)
 
 
+def _silence_removal_status(audio_layout: AudioLayout) -> str:
+    if audio_layout == AudioLayout.MIXED_SINGLE_TRACK:
+        return "skipped_mixed_audio"
+    return "applied"
+
+
 def _build_editorial_review_markdown(
     video_id: str,
     plan: EditorialPlan,
     recipe: EditorialRecipe,
+    audio_layout: AudioLayout = AudioLayout.SPLIT_TRACKS,
 ) -> str:
+    silence_removal = _silence_removal_status(audio_layout)
     lines = [
         f"# Editorial Review — `{video_id}`",
         "",
+        f"- **Audio Layout:** `{audio_layout.value}` (silencios: `{silence_removal}`)",
         f"- **Receta:** `{recipe.recipe_name}` v`{plan.recipe_version or recipe.version}` "
         f"(hash: `{plan.recipe_hash or recipe.recipe_hash}`)",
         f"- **Modelo utilizado:** `{plan.model_used or recipe.ai.primary_model}`",
@@ -394,11 +450,14 @@ def _build_audit_payload(
     plan: EditorialPlan,
     token_usage: TokenUsage,
     recipe: EditorialRecipe | None = None,
+    audio_layout: AudioLayout = AudioLayout.SPLIT_TRACKS,
 ) -> dict[str, Any]:
     active_recipe = recipe or default_recipe()
     critical_flags = plan.critical_safety_flags
     return {
         "video_id": video_id,
+        "audio_layout": audio_layout.value,
+        "silence_removal": _silence_removal_status(audio_layout),
         "recipe": {
             "name": active_recipe.recipe_name,
             "version": plan.recipe_version or active_recipe.version,

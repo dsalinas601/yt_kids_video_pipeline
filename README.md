@@ -1,34 +1,48 @@
 # yt_kids_video_pipeline
 
-> Pipeline automatizado de postproducción de video para YouTube Kids que recorta silencios en grabaciones multipista, analiza eventos multimodales con Gemini API, realiza auditoría COPPA y renderiza el video final con efectos, música y miniatura mediante FFmpeg.
+> Pipeline automatizado de postproducción de video para YouTube Kids que procesa grabaciones `.mp4` de una pista mezclada (CapCut) o `.mkv` multipista (OBS), analiza mejores momentos y anuncios con Gemini API, aplica auditoría COPPA determinista (Whisper + reglas + IA) y renderiza el video final con intro, hook, efectos, música y miniatura mediante FFmpeg.
 
 | | |
 |---|---|
-| **Estado** | Completado (11/11 tareas implementadas y verificadas) |
+| **Estado** | Completado (13/13 tareas implementadas y verificadas) |
 | **Responsable** | NO DOCUMENTADO (sin equipo ni autores definidos en `PROJECT.md` ni `pyproject.toml`) |
 | **Repositorio** | NO DOCUMENTADO (sin remoto Git configurado) |
-| **Última actualización** | 2026-11-20 |
+| **Última actualización** | 2026-12-12 |
 
 > ⚠️ NO DOCUMENTADO: Responsable del proyecto y URL del repositorio remoto.
 
 ## 1. Propósito
 
-Elimina el cuello de botella manual de edición en CapCut para videos de gaming infantil de aproximadamente 30 minutos grabados en OBS en formato `.mkv` multipista (1080p60, Pista 1 de voz y Pista 2 de juego). Produce de forma desatendida `final_video.mp4`, `thumbnail.jpg` y `metadata_and_audit.json` listos para subir a YouTube Kids, ejecutando el renderizado pesado en Google Colab Pro GPU o con fallback automático a CPU local.
+Automatiza la postproducción de videos de gaming infantil (~30 minutos) para YouTube Kids, generando de forma desatendida `final_video.mp4`, `thumbnail.jpg` y `metadata_and_audit.json`, con soporte para GPU NVIDIA en Google Colab Pro (`h264_nvenc`) o fallback automático a CPU local (`libx264`).
 
-Quedan fuera de alcance la subida automática mediante YouTube Data API v3, grabaciones en lienzo doble `3840x1080`, interfaz gráfica o web, exportación de líneas de tiempo XML/EDL, subtítulos palabra por palabra, fine-tuning y procesamiento en tiempo real.
+El pipeline detecta automáticamente el modo de entrada según las pistas de audio del archivo:
 
-## 2. Casos de uso
+- **MP4 de CapCut (1 pista de audio mezclada, `MIXED_SINGLE_TRACK`):** pensado para grabar cámara y voz con el teléfono, grabar la pantalla en tablet o PC, unir ambos en CapCut y entregar el `.mp4` al pipeline. Omite el recorte automático de silencios (remux sin recodificar) y ejecuta intro, hook, mejores momentos con zooms y texto, corte de anuncios, música de fondo con efectos, auditoría COPPA y miniatura IA con facecam real.
+- **MKV de OBS (2 o más pistas separadas, `SPLIT_TRACKS`):** conserva retrocompatibilidad completa con grabaciones multipista (Pista 1 voz, Pista 2 juego), incluyendo recorte automático de silencios sobre la voz y balance independiente (-14 LUFS voz / -26 LUFS juego).
+
+Quedan fuera de alcance la subida automática mediante YouTube Data API v3, lienzo doble `3840x1080`, interfaz gráfica o web, exportación XML/EDL, subtítulos palabra por palabra, fine-tuning, procesamiento en tiempo real, pista auxiliar externa de voz (`voz.wav`) y posición configurable de facecam (siempre arriba a la izquierda).
+
+## 2. Guía rápida para exportar desde CapCut
+
+Sigue estos 4 pasos al unir tu video del teléfono y el del juego en CapCut antes de pasarlo al pipeline:
+
+1. **Tamaño y formato:** usa relación de aspecto **16:9** (horizontal) y exporta en **1080p**, **MP4**, a **30 fps o 60 fps** constantes.
+2. **Posición de la cámara:** coloca el video de tu cara siempre en la **esquina superior izquierda**, ocupando aproximadamente un cuarto del ancho y un tercio del alto de la pantalla. Así los zooms y la miniatura encuadran tu cara correctamente.
+3. **Volumen del juego:** baja el volumen del clip del juego a **25% o 30%** y deja el clip de tu cámara/voz al **100%**. El pipeline nivelará el volumen final del video completo automáticamente.
+4. **Tiempos muertos (opcional):** como en un MP4 el sonido del juego no permite detectar silencios automáticamente, el pipeline no recorta pausas en este modo; si hay ratos muy largos sin hablar, recórtalos rápido en CapCut antes de exportar.
+
+## 3. Casos de uso
 
 | Actor | Objetivo | Resultado esperado | Feature |
 |---|---|---|---|
-| Motor de dominio | Validar entidades inmutables, pistas de audio, duración del hook y separación de eventos | `RawRecording` exige al menos 2 pistas, `hook_clip` se ajusta a `[8.0, 15.0]` s y eventos `< 10.0` s se descartan | `1` |
-| Constructor de filtros | Generar expresiones deterministas `filter_complex` de FFmpeg sin I/O | Extrae `hook_clip` al `00:00`, concatena `intro.mp4` y gameplay, aplica zoom `x=0,y=0`, SFX, `drawtext`, `-14 LUFS`, ducking, Music Drop y mute COPPA | `2` |
-| Caso de uso | Orquestar las 5 etapas en secuencia estricta Silencios hacia IA con caché idempotente | Ejecuta 5 etapas, aborta si hay `< 2` pistas, reutiliza `clean_base.mp4` y `editorial_plan.json` salvo `--force-reanalyze` y audita COPPA | `3` |
-| Adaptadores CLI y disco | Gestionar carpetas `00_assets`/`01_raw`/`02_staging`/`03_output` e invocar `auto-editor` y `ffmpeg` | Ejecuta subprocesos `list[str]` sin `shell=True`, usa `--edit audio:stream=0` y selecciona `h264_nvenc` o fallback `libx264` | `4` |
-| Adaptadores IA e imagen | Analizar el proxy con Gemini 2.5 Pro y generar la miniatura mejorada | Sube proxy a File API, hace polling hasta `ACTIVE`, borra el archivo en `finally` y genera `thumbnail.jpg` con Pillow | `5` |
-| Operador CLI | Ejecutar el pipeline completo por línea de comandos en local o Google Colab | Recibe `--input`, `--base-dir` y `--force-reanalyze`, valida `GEMINI_API_KEY` y registra métricas en consola y `pipeline.log` | `6` |
+| Motor de dominio | Validar entidades inmutables, `AudioLayout`, duración del hook, anuncios y eventos | Acepta 1 pista (`MIXED_SINGLE_TRACK`) o 2+ (`SPLIT_TRACKS`), rechaza 0 pistas, ajusta hook a `[8.0, 15.0]` s y descarta eventos solapados | `1`, `10`, `13` |
+| Constructor de filtros | Generar expresiones deterministas `filter_complex` de FFmpeg sin I/O | Extrae hook al `00:00`, normaliza `fps`/`setsar=1`, concatena `intro.mp4` y gameplay, aplica zoom `x=0,y=0`, SFX, `drawtext`, corte de anuncios, audio adaptado al layout y mute COPPA | `2`, `9`, `10`, `13` |
+| Caso de uso | Orquestar las 5 etapas con caché idempotente y receta versionada | En 1 pista remuxea sin `auto-editor`; en 2+ pistas recorta silencios; invalida caché si cambia `clean_base.mp4` o `recipe_hash`; registra `audio_layout` y `silence_removal` en la auditoría | `3`, `8`, `12`, `13` |
+| Adaptadores CLI y disco | Gestionar carpetas y ejecutar `auto-editor` y `ffmpeg` de forma segura | Subprocesos `list[str]` sin `shell=True`, remux lossless `-c copy`, proxy de 1 o 2 pistas, filtro vocal para Whisper en 1 pista y `h264_nvenc` con fallback `libx264` | `4`, `7`, `8`, `13` |
+| Adaptadores IA, Whisper e imagen | Auditar COPPA de forma determinista, analizar con Gemini y generar miniatura | Transcribe con `faster-whisper`, aplica reglas léxicas/PII + Gemini con fallback de modelos y limpieza `finally`, estiliza miniatura IA enmascarando facecam con fallback clásico | `5`, `11`, `12` |
+| Operador CLI | Ejecutar el pipeline en local o Colab con revisión opcional | Soporta `--input` (`.mp4`/`.mkv`), `--base-dir`, `--recipe`, `--stop-after-plan` y `--force-reanalyze`, leyendo `GEMINI_API_KEY` solo desde entorno | `6`, `12`, `13` |
 
-## 3. Flujo principal
+## 4. Flujo principal
 
 ```mermaid
 sequenceDiagram
@@ -37,43 +51,48 @@ sequenceDiagram
   participant UC as ProcessVideoUseCase
   participant FF as FfmpegCliAdapter
   participant AE as AutoEditorCliAdapter
-  participant GEM as GeminiApiAdapter
-  participant TH as PillowThumbnailAdapter
+  participant AI as Whisper y Gemini
+  participant TH as Imagen y Pillow
   participant FS as LocalOrDriveFsAdapter
 
-  OP->>UC: execute(input_mkv, video_id)
-  UC->>FF: probe_recording(input_mkv)
-  alt Menos de 2 pistas de audio
+  OP->>UC: execute(video.mp4 o video.mkv)
+  UC->>FF: probe_recording(input)
+  alt 0 pistas de audio
     FF-->>UC: InvalidAudioTracksError
-    UC-->>OP: Aborta sin auto-editor ni Gemini
-  else 2 o más pistas de audio
+    UC-->>OP: Aborta inmediatamente
+  else 1 pista (MIXED) o 2+ pistas (SPLIT)
     UC->>FS: ensure_video_directories(video_id)
     alt Sin clean_base.mp4 en caché
-      UC->>AE: remove_silences(0:a:0)
-      AE-->>UC: CleanVideo (clean_base.mp4)
-    else clean_base.mp4 existente
+      alt SPLIT_TRACKS (OBS)
+        UC->>AE: remove_silences(0:a:0)
+        AE-->>UC: CleanVideo
+      else MIXED_SINGLE_TRACK (CapCut)
+        UC->>FF: remux_to_clean_base(-c copy)
+        FF-->>UC: CleanVideo
+      end
+    else clean_base.mp4 en caché
       UC->>FF: probe_clean_video(clean_base.mp4)
     end
-    alt Sin editorial_plan.json o force_reanalyze
-      UC->>FF: generate_proxy(360p, 15fps)
-      UC->>GEM: upload + poll ACTIVE + generate_content
-      Note right of GEM: finally: files.delete()
-      GEM-->>UC: EditorialPlan + tokens
-      UC->>FS: save_editorial_plan()
+    alt Sin plan vigente o force_reanalyze
+      UC->>FF: extract_voice_track + generate_proxy
+      UC->>AI: Transcripción COPPA + análisis Gemini
+      Note right of AI: finally: files.delete()
+      AI-->>UC: EditorialPlan + tokens
+      UC->>FS: save_editorial_plan + editorial_review
     else editorial_plan.json en caché
       UC->>FS: load_editorial_plan()
     end
-    UC->>FF: render_final_video(filter_complex)
+    UC->>FF: render_final_video(filter_complex + fps/SAR)
     UC->>FF: extract_frame(thumbnail_timestamp)
-    UC->>TH: generate_thumbnail(.ttf + borde)
-    UC->>FS: save_metadata_and_audit(COPPA)
+    UC->>TH: máscara facecam + arte IA (fallback clásico)
+    UC->>FS: save_metadata_and_audit(COPPA + layout)
     UC-->>OP: PipelineOutput
   end
 ```
 
-El caso de uso `ProcessVideoUseCase` inspecciona primero las pistas con `ffprobe` (pasos 2–4) y aborta con `InvalidAudioTracksError` si existen menos de 2 streams de audio; luego ejecuta recorte de silencios sobre `0:a:0` (paso 7), análisis multimodal sobre proxy 360p/15fps con limpieza garantizada en `finally` (pasos 10–13), renderizado `filter_complex` (paso 16) y generación de miniatura junto con `metadata_and_audit.json` (pasos 17–19).
+`ProcessVideoUseCase` inspecciona el archivo con `ffprobe` (pasos 1–4) y aborta solo si tiene 0 pistas de audio; según el `AudioLayout` detectado ejecuta `auto-editor` (OBS multipista) o remux lossless sin recorte de silencios (CapCut pista única), ejecuta transcripción COPPA + análisis multimodal sobre proxy 360p/15fps con limpieza en `finally`, renderiza el grafo `filter_complex` normalizando FPS/SAR para `concat`, y genera miniatura IA (con fallback clásico) junto a `metadata_and_audit.json`.
 
-## 4. Arquitectura
+## 5. Arquitectura
 
 ```mermaid
 flowchart TB
@@ -85,24 +104,23 @@ flowchart TB
 
   subgraph APP["Aplicación (src/application)"]
     UC[ProcessVideoUseCase]:::servicio
-    PORTS[5 Puertos Protocol]:::servicio
+    PORTS[7 Puertos Protocol]:::servicio
   end
 
   subgraph DOM["Dominio (src/domain)"]
-    MODELS[Entidades y Reglas]:::servicio
+    MODELS[Entidades, AudioLayout y COPPA]:::servicio
     FFBUILD[Builder filter_complex]:::servicio
   end
 
   subgraph INFRA["Infraestructura (src/infrastructure)"]
     FS[(LocalOrDriveFsAdapter)]:::dato
-    AE[AutoEditorCliAdapter]:::servicio
-    FF[FfmpegCliAdapter]:::servicio
-    GEM[GeminiApiAdapter]:::servicio
+    MEDIA[Ffmpeg y AutoEditor]:::servicio
+    AI[Gemini, Imagen y Whisper]:::servicio
     THUMB[PillowThumbnailAdapter]:::servicio
   end
 
-  EXT_BIN[[auto-editor y ffmpeg]]:::externo
-  EXT_API[[Gemini 2.5 Pro API]]:::externo
+  EXT_BIN[[ffmpeg y auto-editor]]:::externo
+  EXT_API[[Gemini API y Whisper]]:::externo
 
   OP -->|CLI args| CLI
   CLI --> UC
@@ -110,13 +128,11 @@ flowchart TB
   UC --> FFBUILD
   UC --> PORTS
   FS -.-> PORTS
-  AE -.-> PORTS
-  FF -.-> PORTS
-  GEM -.-> PORTS
+  MEDIA -.-> PORTS
+  AI -.-> PORTS
   THUMB -.-> PORTS
-  AE -->|subprocess| EXT_BIN
-  FF -->|subprocess| EXT_BIN
-  GEM -->|File API + JSON| EXT_API
+  MEDIA -->|subprocess| EXT_BIN
+  AI -->|File API / local| EXT_API
 
   classDef actor fill:#E0F2FE,stroke:#0369A1,color:#0C4A6E,stroke-width:2px
   classDef servicio fill:#EDE9FE,stroke:#6D28D9,color:#2E1065,stroke-width:2px
@@ -124,111 +140,119 @@ flowchart TB
   classDef externo fill:#FEF3C7,stroke:#B45309,color:#78350F,stroke-width:2px,stroke-dasharray:5 3
 ```
 
-El sistema sigue Arquitectura Hexagonal (Ports & Adapters): las dependencias apuntan siempre desde `src/main.py` y `src/infrastructure/` hacia `src/application/` y `src/domain/`, manteniendo el dominio completamente aislado de I/O y prohibiendo importaciones directas entre adaptadores.
+El sistema sigue Arquitectura Hexagonal (Ports & Adapters): las dependencias apuntan desde `src/main.py` y `src/infrastructure/` hacia `src/application/` y `src/domain/`, manteniendo el dominio puro sin I/O y sin acoplamiento directo entre adaptadores.
 
 | Capa o módulo | Responsabilidad | Puede depender de |
 |---|---|---|
-| `src/domain/` | Entidades inmutables, constantes, errores tipados y builder puro `filter_complex` | `stdlib` y `pydantic` (cero I/O) |
-| `src/application/` | 5 puertos `Protocol` y orquestación secuencial en `ProcessVideoUseCase` | `src/domain/`, `stdlib`, `logging` |
-| `src/infrastructure/` | Adaptadores concretos de disco, `auto-editor`, `ffmpeg`, Gemini File API y Pillow | `src/domain/`, `src/application/ports.py` |
+| `src/domain/` | Entidades inmutables, `AudioLayout`, receta YAML, reglas COPPA y builder puro `filter_complex` | `stdlib` y `pydantic` (cero I/O) |
+| `src/application/` | 7 puertos `Protocol` y orquestación secuencial en `ProcessVideoUseCase` | `src/domain/`, `stdlib`, `logging` |
+| `src/infrastructure/` | Adaptadores de disco, `auto-editor`, `ffmpeg`, Gemini API/Image, `faster-whisper` y Pillow | `src/domain/`, `src/application/ports.py` |
 | `src/main.py` | CLI `argparse`, logging estructurado, lectura de `GEMINI_API_KEY` y wiring | Todas las capas |
 
-## 5. Requisitos previos
+## 6. Requisitos previos
 
 | Herramienta | Versión | Para qué |
 |---|---|---|
 | Python | `>= 3.11` | Ejecución del pipeline y suite de pruebas |
-| `ffmpeg` y `ffprobe` | Sistema (PATH) | Inspección multimedia, proxy 360p/15fps, extracción de fotograma y renderizado |
-| `auto-editor` | `v24+` | Recorte de silencios analizando únicamente la pista `0:a:0` (`--edit audio:stream=0`) |
-| `pydantic`, `Pillow`, `PyYAML`, `google-genai` | Ver `requirements.txt` | Validación de modelos, miniatura y cliente Gemini File API |
+| `ffmpeg` y `ffprobe` | Sistema (PATH) | Inspección, remux lossless, proxy 360p/15fps, extracción vocal/fotograma y render |
+| `auto-editor` | `29.3.1` | Recorte de silencios solo en grabaciones multipista (`SPLIT_TRACKS`) |
+| `pydantic`, `Pillow`, `PyYAML`, `google-genai`, `faster-whisper` | Ver `requirements.txt` | Validación, miniatura, receta YAML, Gemini File API/Image y transcripción COPPA |
 | `pytest`, `pytest-cov`, `ruff` | Ver `requirements-dev.txt` | Pruebas automatizadas, cobertura y formato/lint |
 
-## 6. Instalación y ejecución
+## 7. Instalación y ejecución
 
-**Validar entorno y calidad con el gatekeeper**
+**Validar entorno y calidad con el gatekeeper (Windows PowerShell)**
 
-```bash
-./init.sh
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\init.ps1
 ```
 
 **Consultar ayuda de la interfaz CLI**
 
-```bash
+```powershell
 python -m src.main --help
 ```
 
-**Ejecutar el pipeline sobre un archivo `.mkv` multipista**
+**Ejecutar el pipeline sobre un `.mp4` de CapCut (o un `.mkv` de OBS)**
 
-```bash
-python -m src.main --input /ruta/01_raw/episodio.mkv --base-dir /ruta/pipeline
+```powershell
+python -m src.main --input C:\ruta\pipeline\01_raw\episodio.mp4 --base-dir C:\ruta\pipeline --recipe recipes/kids_gaming.v1.yaml
 ```
 
-Para forzar la regeneración del proxy y un nuevo análisis en Gemini aun cuando exista `editorial_plan.json` en caché, añadir `--force-reanalyze`.
+**Modo revisión previa antes de renderizar (recomendado para revisar hook y COPPA)**
 
-Resultado esperado: generación de `final_video.mp4`, `thumbnail.jpg`, `metadata_and_audit.json` y `pipeline.log` dentro de `03_output/{video_id}/`.
+```powershell
+python -m src.main --input C:\ruta\pipeline\01_raw\episodio.mp4 --base-dir C:\ruta\pipeline --recipe recipes/kids_gaming.v1.yaml --stop-after-plan
+```
 
-## 7. Configuración
+Para forzar la regeneración del proxy y un nuevo análisis en Gemini aun cuando exista `editorial_plan.json` en caché, añade `--force-reanalyze`.
+
+Resultado esperado en `03_output/{video_id}/`: `final_video.mp4`, `thumbnail.jpg`, `metadata_and_audit.json` y `pipeline.log`. Además se genera `02_staging/{video_id}/editorial_review.md` con el resumen legible de hook, anuncios y alertas COPPA.
+
+## 8. Configuración
 
 | Variable | Obligatoria | Descripción |
 |---|---|---|
-| `GEMINI_API_KEY` | Sí (si requiere análisis) | Clave de API de Google AI Studio leída solo desde entorno; nunca se registra en logs. Si `editorial_plan.json` ya existe en caché y no se usa `--force-reanalyze`, puede omitirse. |
-| `COVERAGE_THRESHOLD` | No | Umbral mínimo de cobertura global exigido por `init.sh` (por defecto `85`). |
-| `DOMAIN_COVERAGE_THRESHOLD` | No | Umbral mínimo de cobertura para `src/domain/` en `init.sh` (por defecto `100`). |
+| `GEMINI_API_KEY` | Sí (si requiere análisis) | Clave de API de Google AI Studio leída solo desde entorno; nunca se registra en logs. Si `editorial_plan.json` ya existe en caché sin `--force-reanalyze`, puede omitirse. |
+| `COVERAGE_THRESHOLD` | No | Umbral mínimo de cobertura global exigido por `init.ps1` (por defecto `85`). |
+| `DOMAIN_COVERAGE_THRESHOLD` | No | Umbral mínimo de cobertura para `src/domain/` en `init.ps1` (por defecto `100`). |
 
-## 8. Pruebas
+## 9. Pruebas
 
-```bash
+```powershell
 python -m pytest tests/ --cov=src --cov-report=term-missing
 ```
 
-La suite actual cuenta con 69 pruebas automatizadas (unitarias en `tests/unit/` e integración con dobles en `tests/integration/infrastructure/`) con 100.00% de cobertura en `src/domain/` y 100.00% global. No realizan llamadas reales a red ni requieren `ffmpeg`, `ffprobe` o `auto-editor` instalados porque subprocesos y SDK se validan mediante mocks; la prueba de humo end-to-end con binarios reales en Google Colab Pro GPU se ejecuta manualmente según `docs/verification.md`.
+La suite cuenta con 105 pruebas automatizadas (unitarias en `tests/unit/` e integración con dobles en `tests/integration/infrastructure/`) con 100.00% de cobertura en `src/domain/` y 100.00% global. No realizan llamadas reales a red ni requieren binarios externos en CI porque subprocesos y SDKs están mockeados; la prueba de humo end-to-end con video real se ejecuta manualmente según `docs/verification.md`.
 
-## 9. Estructura del repositorio
+## 10. Estructura del repositorio
 
 ```text
 yt_kids_video_pipeline/
 ├── src/
 │   ├── main.py                              # Punto de entrada CLI, logging y wiring
-│   ├── domain/                              # Entidades, constantes, errores y builder FFmpeg puro
-│   ├── application/                         # Puertos Protocol y ProcessVideoUseCase
-│   └── infrastructure/                      # Adaptadores de disco, auto-editor, ffmpeg, Gemini y Pillow
+│   ├── domain/                              # Entidades, AudioLayout, receta, reglas COPPA y builder FFmpeg
+│   ├── application/                         # 7 puertos Protocol y ProcessVideoUseCase
+│   └── infrastructure/                      # Adaptadores de disco, auto-editor, ffmpeg, Gemini, Whisper y Pillow
 ├── tests/
 │   ├── unit/                                # Pruebas puras de dominio, caso de uso y CLI
 │   └── integration/infrastructure/          # Pruebas de adaptadores con subprocess/SDK mockeados
-├── docs/                                    # Arquitectura, convenciones, verificación y diagramas
-├── progress/                                # Análisis, plan, historial y estado de sesiones
-├── init.sh                                  # Gatekeeper de formato, lint, arquitectura y cobertura
-├── feature_list.json                        # Registro y estado de las 6 features
+├── recipes/                                 # Hoja de ruta editorial versionada (kids_gaming.v1.yaml)
+├── docs/                                    # Arquitectura, ADR-001, convenciones, verificación, diagramas y wiki
+├── progress/                                # Análisis, planes, reportes de impl/review, historial y estado
+├── .harness/                                # Validador harness-check.ps1
+├── init.ps1                                 # Gatekeeper principal (Windows PowerShell 5.1)
+├── init.sh                                  # Gatekeeper legado (bash/Colab)
+├── feature_list.json                        # Registro y estado de las 13 tareas
 ├── pyproject.toml                           # Configuración de poetry, ruff, pytest y coverage
-├── requirements.txt                         # Dependencias de runtime para Colab
+├── requirements.txt                         # Dependencias de runtime para Colab/local
 └── requirements-dev.txt                     # Dependencias de desarrollo y pruebas
 ```
 
-## 10. Decisiones y limitaciones conocidas
+## 11. Decisiones y limitaciones conocidas
 
 | Tipo | Detalle | Origen |
 |---|---|---|
-| Decisión | Secuencia estricta Silencios hacia IA: el proxy 360p/15fps siempre se genera desde `clean_base.mp4` | `docs/architecture.md` |
-| Decisión | Uso explícito de `--edit audio:stream=0` de `auto-editor` v24+ y borrado obligatorio en `finally` de File API | `progress/current.md` |
-| Decisión | Polling activo con `client.files.get()` hasta `ACTIVE` antes de invocar `gemini-2.5-pro` | `progress/plan_yt_kids_video_pipeline.md` |
-| Limitación | En entorno local Windows de desarrollo, `google-genai` y `auto-editor` no están instalados en Python global; se validan con mocks en CI y se instalan en Colab vía `requirements.txt` | `requirements.txt` |
-| Limitación | El renderizado automático de diagramas a SVG/PNG con `mmdc` falló en este entorno (`Node v18.18.2`, `error: unknown option '-w'`); los diagramas se incluyen como bloques Mermaid en el README y fuentes `.mmd` en `docs/diagrams/src/` | `progress/docs_readme.md` |
+| Decisión | Soporte dual con detección automática (`AudioLayout`): 1 pista `.mp4` CapCut omite `auto-editor` (remux lossless `-c copy`) y normaliza `fps`/`setsar=1` antes de `concat`; 2+ pistas `.mkv` OBS mantiene el flujo multipista | `docs/adr/001-ingesta-mp4-pista-unica.md` |
+| Decisión | Auditoría COPPA determinista (`faster-whisper` + léxico/PII en `recipes/kids_gaming.v1.yaml`) combinada con Gemini y padding de seguridad de 0.5 s | `docs/architecture.md` |
+| Decisión | Facecam fija en esquina superior izquierda (`FACECAM_REGION`); pista externa `voz.wav` descartada por simplicidad operativa | `docs/adr/001-ingesta-mp4-pista-unica.md` |
+| Limitación | En MP4 de pista única el silenciado COPPA `CRITICAL` silencia voz y juego en ese tramo, el balance voz/juego se define en CapCut y efectos fuertes del juego pueden reducir parcialmente la precisión de Whisper (mitigado con prefiltrado vocal `100–7500 Hz`) | `docs/adr/001-ingesta-mp4-pista-unica.md` |
 | Limitación | No incluye subida a YouTube Data API v3, lienzo doble `3840x1080`, GUI ni subtítulos palabra por palabra | `PROJECT.md` |
 
-## 11. Solución de problemas
+## 12. Solución de problemas
 
 | Síntoma | Causa probable | Solución |
 |---|---|---|
-| Error `InvalidAudioTracksError` inmediato | El `.mkv` de entrada tiene menos de 2 pistas de audio independientes | Verificar configuración de pistas en OBS (Pista 1 Voz, Pista 2 Juego) antes de reintentar |
-| Código de salida `1` con mensaje de `GEMINI_API_KEY` | Falta la variable de entorno al requerir análisis multimodal | Exportar `GEMINI_API_KEY` en el entorno o usar caché existente de `editorial_plan.json` sin `--force-reanalyze` |
-| Renderizado usa `libx264 -preset ultrafast` en lugar de GPU | El binario `ffmpeg` del entorno no reporta el codificador `h264_nvenc` | Ejecutar en entorno con GPU NVIDIA y compilación NVENC (Google Colab Pro GPU) |
-| Error `bash` en Windows al ejecutar `./init.sh` | `bash` apunta a WSL sin distribución instalada | Ejecutar `./init.sh` desde Git Bash (`C:\Program Files\Git\bin\bash.exe`) |
-| `clean_base.mp4` incompleto tras desconexión de Colab | El entorno de Colab se desconectó mientras `auto-editor` exportaba el archivo | Al reintentar, el caso de uso detecta el fallo en `ffprobe` y regenera automáticamente `clean_base.mp4` |
+| Error `InvalidAudioTracksError` inmediato | El archivo `.mp4` o `.mkv` de entrada tiene 0 pistas de audio (video mudo) | Verificar que la exportación en CapCut o grabación en OBS incluya al menos una pista de audio |
+| Código de salida `1` con mensaje de `GEMINI_API_KEY` | Falta la variable de entorno al requerir análisis multimodal | Definir `GEMINI_API_KEY` en el entorno o usar caché vigente de `editorial_plan.json` sin `--force-reanalyze` |
+| La cámara sale cortada en zooms o miniatura | La cámara en CapCut no se colocó en la esquina superior izquierda | Ubicar la facecam arriba a la izquierda (~28% ancho por 30% alto) y volver a exportar |
+| Renderizado usa `libx264 -preset ultrafast` en lugar de GPU | El binario `ffmpeg` del entorno no reporta `h264_nvenc` | Ejecutar en entorno con GPU NVIDIA y compilación NVENC (Google Colab Pro GPU) |
+| `clean_base.mp4` incompleto tras desconexión de Colab | El entorno se desconectó mientras se generaba `clean_base.mp4` | Al reintentar, el caso de uso detecta el archivo corrupto en `ffprobe` y lo regenera automáticamente |
 
-## 12. Mantenimiento
+## 13. Mantenimiento
 
-Regenerar diagramas SVG y PNG a partir de las fuentes editables en `docs/diagrams/src/`: ejecutar el script `render.py` del skill `documenter` (`python <ruta-skill>/scripts/render.py`).
+Las fuentes editables de los diagramas viven en `docs/diagrams/src/arquitectura.mmd` y `docs/diagrams/src/flujo-principal.mmd` y deben coincidir con los bloques Mermaid de este README.
 
-Fuentes editables de los diagramas: `docs/diagrams/src/arquitectura.mmd` y `docs/diagrams/src/flujo-principal.mmd`.
+Para regenerar los bloques listos para publicar en SharePoint (`docs/wiki/`), ejecutar el script `split_wiki.py --strict` del skill `documenter`.
 
 Contacto o soporte: NO DOCUMENTADO (sin canal de soporte definido en los artefactos del proyecto).

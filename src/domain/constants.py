@@ -1,6 +1,7 @@
 """Named business constants for yt_kids_video_pipeline (no magic numbers)."""
 
-MIN_AUDIO_TRACKS: int = 2
+MIN_AUDIO_TRACKS: int = 1
+SPLIT_LAYOUT_MIN_TRACKS: int = 2
 
 SILENCE_MARGIN_BEFORE_SEC: float = 0.5
 SILENCE_MARGIN_AFTER_SEC: float = 1.0
@@ -39,6 +40,8 @@ PROXY_VOICE_VOLUME: float = 1.0
 PROXY_GAME_VOLUME: float = 0.25
 VOICE_TRACK_SAMPLE_RATE: int = 16000
 VOICE_TRACK_CHANNELS: int = 1
+VOICE_BANDPASS_HIGHPASS_HZ: int = 100
+VOICE_BANDPASS_LOWPASS_HZ: int = 7500
 MILLISECONDS_PER_SECOND: int = 1000
 
 DEFAULT_RECIPE_NAME: str = "kids_gaming"

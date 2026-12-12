@@ -29,7 +29,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--input",
         required=True,
-        help="Path to the raw multitrack .mkv video file.",
+        help="Path to the raw video file (.mkv multitrack OBS or .mp4 single-track CapCut).",
     )
     parser.add_argument(
         "--base-dir",

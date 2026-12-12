@@ -13,6 +13,7 @@ from src.domain.errors import (
     ThumbnailArtError,
 )
 from src.domain.models import (
+    AudioLayout,
     CleanVideo,
     DynamicEvent,
     EditorialPlan,
@@ -38,6 +39,7 @@ from src.domain.recipe import (
 
 __all__ = [
     "AiRecipeConfig",
+    "AudioLayout",
     "AudioRecipeConfig",
     "CleanVideo",
     "CoppaRecipeConfig",

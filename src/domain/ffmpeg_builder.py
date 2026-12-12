@@ -15,6 +15,7 @@ from src.domain.constants import (
     VOICE_TARGET_LUFS,
 )
 from src.domain.models import (
+    AudioLayout,
     DynamicEvent,
     EditorialPlan,
     EventCategory,
@@ -27,6 +28,7 @@ from src.domain.recipe import EditorialRecipe
 
 SFX_INPUT_START_INDEX: int = 3
 BASE_AUDIO_MIX_INPUTS: int = 3
+MIXED_BASE_AUDIO_MIX_INPUTS: int = 2
 MUSIC_DROP_CATEGORIES: frozenset[EventCategory] = frozenset(
     {EventCategory.SURPRISE, EventCategory.LAUGH}
 )
@@ -120,10 +122,17 @@ def _build_ad_exclusion_expr(ad_segments: tuple[TimeSegment, ...]) -> str:
     return f"not({clauses})"
 
 
+def _format_fps(target_fps: float) -> str:
+    if float(target_fps).is_integer():
+        return str(int(target_fps))
+    return f"{target_fps:.3f}".rstrip("0").rstrip(".")
+
+
 def _build_gameplay_video_chain(
     events: tuple[DynamicEvent, ...],
     font_path: str,
     output_label: str = "[gameplay_v]",
+    fps_sar_suffix: str = "",
 ) -> list[str]:
     chains: list[str] = []
     current_label = "[v_main_src]"
@@ -153,10 +162,60 @@ def _build_gameplay_video_chain(
         if event.impact_text is not None
     ]
     if drawtext_filters:
-        chains.append(f"{current_label}{','.join(drawtext_filters)}{output_label}")
+        chains.append(f"{current_label}{','.join(drawtext_filters)}{fps_sar_suffix}{output_label}")
     else:
-        chains.append(f"{current_label}scale={CANVAS_WIDTH}:{CANVAS_HEIGHT}{output_label}")
+        chains.append(
+            f"{current_label}scale={CANVAS_WIDTH}:{CANVAS_HEIGHT}{fps_sar_suffix}{output_label}"
+        )
     return chains
+
+
+def _build_audio_prep_and_hook(
+    audio_layout: AudioLayout,
+    coppa_filters: list[str],
+    voice_lufs: float,
+    game_lufs: float,
+    hook_start: float,
+    hook_end: float,
+) -> tuple[list[str], list[str], str, list[str], int]:
+    coppa_prefix = f"{','.join(coppa_filters)}," if coppa_filters else ""
+    if audio_layout == AudioLayout.MIXED_SINGLE_TRACK:
+        prep_chains = [
+            f"[0:a:0]{coppa_prefix}loudnorm=I={voice_lufs}:TP=-1.5:LRA=11,"
+            f"aresample={AUDIO_SAMPLE_RATE},"
+            "asplit=3[mix_hook_src][mix_main][mix_sc]"
+        ]
+        hook_audio_chains = [
+            f"[mix_hook_src]atrim=start={hook_start}:end={hook_end},asetpts=PTS-STARTPTS[hook_a]"
+        ]
+        return (
+            prep_chains,
+            hook_audio_chains,
+            "[mix_sc]",
+            ["[mix_main]", "[bgm_ducked]"],
+            MIXED_BASE_AUDIO_MIX_INPUTS,
+        )
+
+    prep_chains = [
+        f"[0:a:0]{coppa_prefix}loudnorm=I={voice_lufs}:TP=-1.5:LRA=11,"
+        f"aresample={AUDIO_SAMPLE_RATE},"
+        "asplit=3[voice_hook_src][voice_mix][voice_sc]",
+        f"[0:a:1]loudnorm=I={game_lufs}:TP=-1.5:LRA=11,"
+        f"aresample={AUDIO_SAMPLE_RATE},"
+        "asplit=2[game_hook_src][game_att]",
+    ]
+    hook_audio_chains = [
+        f"[voice_hook_src]atrim=start={hook_start}:end={hook_end},asetpts=PTS-STARTPTS[hook_voice_a]",
+        f"[game_hook_src]atrim=start={hook_start}:end={hook_end},asetpts=PTS-STARTPTS[hook_game_a]",
+        "[hook_voice_a][hook_game_a]amix=inputs=2:duration=first:normalize=0[hook_a]",
+    ]
+    return (
+        prep_chains,
+        hook_audio_chains,
+        "[voice_sc]",
+        ["[voice_mix]", "[game_att]", "[bgm_ducked]"],
+        BASE_AUDIO_MIX_INPUTS,
+    )
 
 
 def build_filter_complex(
@@ -164,64 +223,60 @@ def build_filter_complex(
     font_path: str,
     sfx_dir: str = ASSET_SFX_DIR_REL_PATH,
     recipe: EditorialRecipe | None = None,
+    audio_layout: AudioLayout = AudioLayout.SPLIT_TRACKS,
+    target_fps: float | None = None,
 ) -> FilterComplexSpec:
     """Build the complete deterministic FFmpeg filter_complex graph for an EditorialPlan."""
     chains: list[str] = []
     voice_lufs = recipe.audio.voice_lufs if recipe is not None else VOICE_TARGET_LUFS
     game_lufs = recipe.audio.game_target_lufs if recipe is not None else GAME_TARGET_LUFS
     music_drop_sec = recipe.audio.music_drop_sec if recipe is not None else MUSIC_DROP_DURATION_SEC
+    fps_sar_suffix = f",fps={_format_fps(target_fps)},setsar=1" if target_fps is not None else ""
 
-    # 1. Split raw clean_base video and normalized voice/game audio streams for hook + gameplay
-    chains.append("[0:v:0]split=2[v_hook_src][v_main_src]")
-
-    coppa_filters = _build_coppa_mute_filters(plan.safety_flags)
-    voice_norm_chain = (
-        f"loudnorm=I={voice_lufs}:TP=-1.5:LRA=11,"
-        f"aresample={AUDIO_SAMPLE_RATE},"
-        "asplit=3[voice_hook_src][voice_mix][voice_sc]"
-    )
-    if coppa_filters:
-        chains.append(f"[0:a:0]{','.join(coppa_filters)},{voice_norm_chain}")
-    else:
-        chains.append(f"[0:a:0]{voice_norm_chain}")
-
-    chains.append(
-        f"[0:a:1]loudnorm=I={game_lufs}:TP=-1.5:LRA=11,"
-        f"aresample={AUDIO_SAMPLE_RATE},"
-        "asplit=2[game_hook_src][game_att]"
-    )
-
-    # 2. Extract hook_clip at 00:00 (voice + game audio) and normalize intro timestamps
     hook_start = plan.hook_clip.start_sec
     hook_end = plan.hook_clip.end_sec
+    coppa_filters = _build_coppa_mute_filters(plan.safety_flags)
+    prep_audio, hook_audio, sidechain_label, base_mix_labels, base_mix_count = (
+        _build_audio_prep_and_hook(
+            audio_layout=audio_layout,
+            coppa_filters=coppa_filters,
+            voice_lufs=voice_lufs,
+            game_lufs=game_lufs,
+            hook_start=hook_start,
+            hook_end=hook_end,
+        )
+    )
+
+    # 1. Split raw clean_base video and normalized audio stream(s) for hook + gameplay
+    chains.append("[0:v:0]split=2[v_hook_src][v_main_src]")
+    chains.extend(prep_audio)
+
+    # 2. Extract hook_clip at 00:00 and normalize intro timestamps (+ optional fps/setsar)
     chains.append(
         f"[v_hook_src]trim=start={hook_start}:end={hook_end},"
-        f"setpts=PTS-STARTPTS,scale={CANVAS_WIDTH}:{CANVAS_HEIGHT}[hook_v]"
+        f"setpts=PTS-STARTPTS,scale={CANVAS_WIDTH}:{CANVAS_HEIGHT}{fps_sar_suffix}[hook_v]"
     )
+    chains.extend(hook_audio)
     chains.append(
-        f"[voice_hook_src]atrim=start={hook_start}:end={hook_end},asetpts=PTS-STARTPTS[hook_voice_a]"
+        f"[1:v:0]scale={CANVAS_WIDTH}:{CANVAS_HEIGHT},setpts=PTS-STARTPTS{fps_sar_suffix}[intro_v]"
     )
-    chains.append(
-        f"[game_hook_src]atrim=start={hook_start}:end={hook_end},asetpts=PTS-STARTPTS[hook_game_a]"
-    )
-    chains.append("[hook_voice_a][hook_game_a]amix=inputs=2:duration=first:normalize=0[hook_a]")
-    chains.append(f"[1:v:0]scale={CANVAS_WIDTH}:{CANVAS_HEIGHT},setpts=PTS-STARTPTS[intro_v]")
     chains.append("[1:a:0]asetpts=PTS-STARTPTS[intro_a]")
 
     has_ads = bool(plan.ad_segments)
     gameplay_v_out = "[gameplay_v_fx]" if has_ads else "[gameplay_v]"
     gameplay_a_out = "[gameplay_a_mix]" if has_ads else "[gameplay_a]"
 
-    # 3. Gameplay video: corner-anchored zoom + conditional drawtext
+    # 3. Gameplay video: corner-anchored zoom + conditional drawtext (+ optional fps/setsar)
     chains.extend(
         _build_gameplay_video_chain(
             plan.dynamic_events,
             font_path=font_path,
             output_label=gameplay_v_out,
+            fps_sar_suffix=fps_sar_suffix,
         )
     )
 
-    # 4. Audio mixing: -14 LUFS voice, -26 LUFS game, sidechaincompress + Music Drops on bgm, SFX
+    # 4. Audio mixing: normalized main audio, sidechaincompress + Music Drops on bgm, SFX
     bgm_drops = _build_bgm_drop_filters(plan.dynamic_events, music_drop_sec=music_drop_sec)
     if bgm_drops:
         chains.append(f"[2:a:0]{','.join(bgm_drops)}[bgm_dropped]")
@@ -230,7 +285,7 @@ def build_filter_complex(
         bgm_source_label = "[2:a:0]"
 
     chains.append(
-        f"{bgm_source_label}[voice_sc]sidechaincompress="
+        f"{bgm_source_label}{sidechain_label}sidechaincompress="
         "threshold=0.02:ratio=6:attack=50:release=300[bgm_ducked]"
     )
 
@@ -245,8 +300,8 @@ def build_filter_complex(
         sfx_labels.append(sfx_label)
         sfx_paths.append(f"{normalized_sfx_dir}/{event.category.value.lower()}.wav")
 
-    mix_inputs = ["[voice_mix]", "[game_att]", "[bgm_ducked]", *sfx_labels]
-    total_mix_inputs = BASE_AUDIO_MIX_INPUTS + len(sfx_labels)
+    mix_inputs = [*base_mix_labels, *sfx_labels]
+    total_mix_inputs = base_mix_count + len(sfx_labels)
     chains.append(
         f"{''.join(mix_inputs)}amix=inputs={total_mix_inputs}:"
         f"duration=first:normalize=0{gameplay_a_out}"
